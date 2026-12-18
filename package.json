@@ -1,0 +1,56 @@
+{
+  "name": "magpie-cherry-cloud-auth",
+  "version": "0.1.0",
+  "description": "Cherry Cloud authentication provider for Magpie: direct signed cloud requests, session renewal, free AMD models and native usage cards. No local bridge, page or tray process.",
+  "type": "module",
+  "main": "index.mjs",
+  "exports": "./index.mjs",
+  "license": "MIT",
+  "author": "TerryHank",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/TerryHank/magpie-cherry-cloud-auth.git"
+  },
+  "homepage": "https://github.com/TerryHank/magpie-cherry-cloud-auth#readme",
+  "bugs": {
+    "url": "https://github.com/TerryHank/magpie-cherry-cloud-auth/issues"
+  },
+  "keywords": [
+    "magpie",
+    "magpie-plugin",
+    "opencode",
+    "opencode-plugin",
+    "auth",
+    "provider",
+    "cherry-cloud",
+    "cherry",
+    "amd"
+  ],
+  "files": [
+    "index.mjs",
+    "cloud-client.mjs",
+    "login.mjs",
+    "README.md",
+    "LICENSE",
+    "CHANGELOG.md",
+    "THIRD_PARTY.md"
+  ],
+  "engines": {
+    "node": ">=20",
+    "magpie": ">=0.1.6671"
+  },
+  "scripts": {
+    "test": "node scripts/e2e.mjs",
+    "check": "node --check index.mjs"
+  },
+  "magpie": {
+    "name": "Cherry Cloud",
+    "summary": {
+      "zh": "Cherry Cloud 云端直连鉴权：会话刷新、设备签名、免费 AMD 模型和原生用量卡片；流量由 Magpie 转发。",
+      "en": "Direct Cherry Cloud authentication, token renewal, signed requests and free AMD models through Magpie. No local bridge or extra page."
+    }
+  },
+  "dependencies": {
+    "@cherryinternal/accounts-portal": "0.3.1"
+  }
+}

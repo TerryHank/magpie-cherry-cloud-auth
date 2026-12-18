@@ -1,0 +1,31 @@
+{
+  "version": "0.1.0",
+  "platform": "Windows x64",
+  "magpieVersion": "0.1.6671",
+  "browserSignInVerified": true,
+  "independentDeviceSession": true,
+  "legacyModelRelayOfflineDuringTest": true,
+  "cloudRefreshTokenRotated": true,
+  "directGatewayModels": 4,
+  "requests": [
+    {
+      "model": "cherry-cloud/deepseek-v4-flash",
+      "status": 200,
+      "streaming": true,
+      "tokens": 40,
+      "events": 12,
+      "completedStream": true,
+      "elapsedMs": 1391
+    },
+    {
+      "model": "cherry-cloud/qwen4-35b-a3b",
+      "status": 200,
+      "streaming": false,
+      "tokens": 15,
+      "events": 0,
+      "completedStream": null,
+      "elapsedMs": 650
+    }
+  ],
+  "credentialValuesIncluded": false
+}

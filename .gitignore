@@ -1,0 +1,14 @@
+node_modules/
+.openbot-build/
+TASKS.md
+*.tgz
+.env*
+cherry.config.json
+cherry.state.json
+plugin-auth.json
+manager.json
+magpie-control.json
+magpie-manager-status.json
+status.json
+gateway.pid
+*.log
