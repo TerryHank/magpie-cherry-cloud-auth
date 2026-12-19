@@ -1,4 +1,4 @@
-import { createCloudClient, decodeCredentials, providerId, cloudOrigin } from './cloud-client.mjs';
+import { activeEntitlements, createCloudClient, decodeCredentials, providerId, cloudOrigin } from './cloud-client.mjs';
 import { beginBrowserLogin } from './login.mjs';
 
 function observeResponse(response, onDone) {
@@ -68,6 +68,59 @@ function observeResponse(response, onDone) {
   return new Response(body, { status: response.status, statusText: response.statusText, headers: response.headers });
 }
 
+// entitlementPlan returns the active paid plan's name (Cherry Plus) from the
+// account snapshot, so paid models can be tagged and the usage card named.
+function entitlementPlan(account) {
+  const active = activeEntitlements(account);
+  const primary = active.find((item) => item?.is_free !== true) ?? active[0];
+  return primary?.plan?.display_name ?? primary?.plan?.name ?? primary?.plan_name ?? '';
+}
+
+function entitlementUntil(account) {
+  const active = activeEntitlements(account);
+  const primary = active.find((item) => item?.is_free !== true) ?? active[0];
+  return primary?.expires_at ?? primary?.period_end ?? undefined;
+}
+
+// usageFromAccount turns the account snapshot's quota pools into Magpie usage
+// windows. Unknown shapes yield fewer fields rather than invented numbers.
+function usageFromAccount(account) {
+  const active = activeEntitlements(account);
+  const paid = active.filter((item) => item?.is_free !== true);
+  const primary = paid[0] ?? active[0];
+  const windows = [];
+  const pools = [
+    ...(Array.isArray(account?.quota_pools) ? account.quota_pools : []),
+    ...active.flatMap((entitlement) => (Array.isArray(entitlement.quota_pools) ? entitlement.quota_pools : [])),
+  ];
+  const seen = new Set();
+  for (const pool of pools) {
+    if (!pool || !Array.isArray(pool.windows)) continue;
+    if (pool.allocation_id && seen.has(pool.allocation_id)) continue;
+    if (pool.allocation_id) seen.add(pool.allocation_id);
+    const covered = Array.isArray(pool.model_ids) ? pool.model_ids.length : 0;
+    pool.windows.forEach((window, index) => {
+      const limit = Number(window?.limit_units);
+      const usedUnits = Number(window?.used_units);
+      if (!Number.isFinite(limit) || limit <= 0 || !Number.isFinite(usedUnits)) return;
+      const used = Math.max(0, (usedUnits / limit) * 100);
+      const remaining = Math.max(0, Math.ceil(((limit - usedUnits) / limit) * 100));
+      const entry = {
+        name: pool.display_name || window.name || window.label || (pool.windows.length > 1 ? `月度额度 ${index + 1}` : '额度'),
+        used,
+        display: `剩余 ${remaining}%`,
+      };
+      const span = Number(window?.duration_seconds);
+      if (Number.isFinite(span) && span > 0) entry.span = Math.round(span);
+      const resetsAt = window.next_recovery_at ?? window.resets_at ?? window.resetsAt ?? window.period_end ?? primary?.expires_at;
+      if (resetsAt) entry.resetsAt = resetsAt;
+      if (covered > 0) entry.display += ` · 覆盖 ${covered} 个模型`;
+      windows.push(entry);
+    });
+  }
+  return { windows };
+}
+
 export default {
   id: providerId,
   async server(input) {
@@ -89,23 +142,31 @@ export default {
       return state;
     };
     const mapModels = (state, models) => {
+      const planName = entitlementPlan(state.account);
       return Object.fromEntries(models.map((model) => {
         const bare = model.id.startsWith('amd/') ? model.id.slice(4) : model.id;
         const id = bare !== model.id && models.some((candidate) => candidate.id === bare) ? model.id : bare;
-        return [id, {
+        const isFree = model.is_free === true || model.provider === 'amd' || model.standalone === true;
+        const anthropic = model.endpoint_type === 'anthropic-messages' || model.endpoint_type === 'anthropic_messages';
+        const entry = {
           id,
           name: model.display_name || model.id,
-          api: { id: model.id, url: `${state.origin}/v1`, npm: '@ai-sdk/openai-compatible' },
+          api: { id: model.id, url: `${state.origin}/v1`, npm: anthropic ? '@ai-sdk/anthropic' : '@ai-sdk/openai-compatible' },
           limit: { context: Number(model.context_window) || 0, output: Number(model.max_output_tokens) || 0 },
           capabilities: { reasoning: !!model.capabilities?.includes('reasoning'), toolcall: !!model.capabilities?.includes('function-call'), attachment: !!model.capabilities?.includes('image-recognition'), input: { text: true, image: !!model.capabilities?.includes('image-recognition') }, output: { text: true } },
-          free: true,
-          cost: { input: 0, output: 0, cache: { read: 0, write: 0 } },
-          tag: model.provider === 'amd' ? 'AMD · 免费' : '免费',
-        }];
+        };
+        if (isFree) {
+          entry.free = true;
+          entry.cost = { input: 0, output: 0, cache: { read: 0, write: 0 } };
+        }
+        const tag = model.provider === 'amd' ? 'AMD · 免费' : isFree ? '免费' : (planName || '付费');
+        entry.tag = tag;
+        return [id, entry];
       }));
     };
     const modelsFor = async (state) => {
       const models = await state.client.models();
+      state.account = await state.client.account().catch(() => state.account);
       state.models = models;
       await input.client.auth.lock({ path: { id: providerId } }, async (stored) => {
         if (stored && JSON.stringify(stored.modelCatalog) !== JSON.stringify(models)) await input.client.auth.set({ path: { id: providerId }, body: { ...stored, modelCatalog: models } });
@@ -141,13 +202,21 @@ export default {
         },
         async usage(getAuth) {
           const state = await getState(getAuth);
+          const account = await state.client.account().catch(() => state.account);
+          if (account) state.account = account;
           if (!state.models.length) await modelsFor(state);
           const last = state.last;
           const speed = last?.tokensPerSecond !== null && last?.tokensPerSecond !== undefined ? `${last.estimated ? '≈' : ''}${last.tokensPerSecond.toFixed(1)} tok/s · ${last.tokens} token` : '等待模型请求';
+          const quota = account ? usageFromAccount(account) : { windows: [] };
+          const plan = entitlementPlan(account) || `Cherry Cloud · 可用 ${state.models.length}`;
+          const until = entitlementUntil(account);
+          const user = account?.account?.display_name || undefined;
           return {
-            plan: `Cherry Cloud · 免费 ${state.models.length} · AMD ${state.models.filter((model) => model.provider === 'amd').length}`,
-            balance: '云端直连 · 由 Magpie 转发',
+            plan,
+            ...(until ? { until } : {}),
+            ...(user ? { user } : {}),
             windows: [
+              ...quota.windows,
               { name: '最近速度', display: speed, aside: true },
               { name: '接入方式', display: '插件维护会话与签名；Magpie 处理路由、接口转换和流式输出', aside: true },
             ],
@@ -159,7 +228,7 @@ export default {
           if (id !== 'refresh') throw new Error('Unknown action.');
           const state = await getState(getAuth);
           await modelsFor(state);
-          return { message: `已读取 ${state.models.length} 个免费模型。` };
+          return { message: `已读取 ${state.models.length} 个可用模型。` };
         },
       },
       provider: {

@@ -1,6 +1,6 @@
 {
   "name": "magpie-cherry-cloud-auth",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Cherry Cloud authentication provider for Magpie: direct signed cloud requests, session renewal, free AMD models and native usage cards. No local bridge, page or tray process.",
   "type": "module",
   "main": "index.mjs",

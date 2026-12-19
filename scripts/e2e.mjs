@@ -21,10 +21,15 @@ const chatIds = [];
 const stream = 'data: {"choices":[{"delta":{"content":"测试 OK"}}]}\n\ndata: {"usage":{"completion_tokens":4},"choices":[]}\n\ndata: [DONE]\n\n';
 const catalog = [
   { id: 'amd/fast-model', display_name: 'AMD free', is_free: true, provider: 'amd', context_window: 100000, max_output_tokens: 2000, capabilities: ['function-call'] },
-  { id: 'other-free', display_name: 'Other free', is_free: true, context_window: 200000, max_output_tokens: 4000, capabilities: ['reasoning'] },
-  { id: 'paid-model', is_free: false },
+  { id: 'other-free', display_name: 'Other free', is_free: true, standalone: true, context_window: 200000, max_output_tokens: 4000, capabilities: ['reasoning'] },
+  { id: 'paid-model', display_name: 'Paid model', is_free: false, endpoint_type: 'openai-chat-completions', context_window: 1000000, max_output_tokens: 393216, capabilities: ['function-call', 'reasoning', 'image-recognition'] },
   { id: 'amd/locked', is_free: true, activation_required: true },
 ];
+const account = {
+  account: { display_name: 'Tester' },
+  entitlements: [{ plan_name: 'Cherry Plus', is_free: false, status: 'active', model_ids: ['paid-model'], expires_at: '2027-01-19T15:59:59Z' }],
+  quota_pools: [{ allocation_id: 'pool-1', display_name: '月度共享额度', model_ids: ['paid-model'], windows: [{ duration_seconds: 2678400, limit_units: 160000000, used_units: 13156, next_recovery_at: '2027-01-19T15:59:59Z' }] }],
+};
 const server = createServer(async (request, response) => {
   let body = '';
   for await (const bytes of request) body += bytes;
@@ -45,6 +50,7 @@ const server = createServer(async (request, response) => {
   }
   if (request.headers.authorization !== `Bearer ${auth.access}`) { response.writeHead(401).end(); return; }
   if (request.url.startsWith('/v1/models')) { assert.equal(idempotency, ''); response.end(JSON.stringify({ data: catalog })); return; }
+  if (request.url.startsWith('/api/v1/account')) { assert.equal(idempotency, ''); response.end(JSON.stringify(account)); return; }
   assert.match(idempotency, /^[A-Za-z0-9_-]{43}$/);
   chatIds.push(idempotency);
   if (rejectNext) { rejectNext = false; response.writeHead(401).end(); return; }
@@ -82,8 +88,10 @@ try {
   const first = client(), second = client();
   const lists = await Promise.all(Array.from({ length: 12 }, (_, i) => (i % 2 ? first : second).models()));
   assert.equal(refreshes, 1);
-  assert.equal(lists[0].length, 2);
-  checks.push('device signatures verified by real HTTP server', 'one rotating refresh across concurrent clients', 'paid and activation-locked models excluded');
+  assert.equal(lists[0].length, 3);
+  assert.ok(lists[0].some((model) => model.id === 'paid-model'));
+  assert.ok(!lists[0].some((model) => model.id === 'amd/locked'));
+  checks.push('device signatures verified by real HTTP server', 'one rotating refresh across concurrent clients', 'paid models included and activation-locked models excluded');
   rejectNext = true;
   const response = await first.fetch(request('amd/fast-model'));
   assert.equal((await response.json()).choices[0].message.content, 'OK');
@@ -119,11 +127,16 @@ try {
   const streamed = await loader.fetch(request('amd/fast-model', true));
   assert.equal(await streamed.text(), stream);
   const usage = await hooks.auth.usage(async () => auth);
-  assert.ok(usage.windows[0].display.includes('4 token'));
+  const quotaWindow = usage.windows.find((w) => w.name === '月度共享额度');
+  assert.ok(quotaWindow && quotaWindow.display.includes('剩余 100%') && quotaWindow.display.includes('覆盖 1 个模型'));
+  assert.equal(quotaWindow.resetsAt, '2027-01-19T15:59:59Z');
+  assert.equal(usage.plan, 'Cherry Plus');
+  assert.equal(usage.user, 'Tester');
+  assert.ok(usage.windows.some((w) => w.display.includes('4 token')));
   assert.equal(tags.length, 1);
   assert.deepEqual(usage.actions.map((action) => action.id), ['refresh', 'details']);
   assert.equal(hooks.auth.methods[0].type, 'oauth');
-  checks.push('Magpie provider uses direct cloud transport', 'byte-preserving UTF-8 SSE', 'actual token usage observed', 'native model tags and card actions', 'native browser sign-in button');
+  checks.push('Magpie provider uses direct cloud transport', 'byte-preserving UTF-8 SSE', 'actual token usage observed', 'quota window from account snapshot', 'native model tags and card actions', 'native browser sign-in button');
 } finally {
   globalThis.fetch = nativeFetch;
   server.closeAllConnections();
@@ -145,7 +158,7 @@ const fixtureAccount = (options) => {
     async enterCloud(device) { usedDevice = device; return { apiOrigin: 'https://cloud.cherryai.com.cn', tokenSet: { access_token: 'fixture-access', refresh_token: 'fixture-refresh', session_id: 'fixture-session', expires_in: 3600 }, account: { device: { id: 'fixture-device' }, account: { id: 'fixture-account' } } }; },
   };
 };
-const loginFetch = async () => new Response(JSON.stringify({ data: catalog }), { headers: { 'content-type': 'application/json' } });
+const loginFetch = async (url) => new Response(JSON.stringify(String(url).includes('/api/v1/account') ? account : { data: catalog }), { headers: { 'content-type': 'application/json' } });
 const flow = await beginBrowserLogin({ createAccount: fixtureAccount, fetcher: loginFetch });
 const bad = await nativeFetch(`${redirect}?state=wrong`);
 assert.equal(bad.status, 400);
@@ -157,7 +170,7 @@ const signedIn = await flow.callback();
 assert.equal(signedIn.type, 'success');
 assert.equal(usedDevice.publicKey.length, 43);
 assert.equal(signedIn.machineCode.length, 43);
-assert.equal(signedIn.modelCatalog.length, 2);
+assert.equal(signedIn.modelCatalog.length, 3);
 assert.equal(await storage.get('identity-token'), null);
 checks.push('real callback listener rejects wrong state before success', 'new device credentials generated per login', 'portal identity tokens stay in memory and are cleared');
 const cancellation = new AbortController();
