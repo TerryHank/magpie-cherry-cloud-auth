@@ -63,6 +63,46 @@ export function signedHeaders(credentials, method, target, body, token, idempote
   return headers;
 }
 
+// activeEntitlements returns the currently active plan entitlements of the
+// account snapshot (/api/v1/account). A paid Cherry Plus plan lists the model
+// ids the account may call; the free standalone model needs no entitlement.
+export function activeEntitlements(account) {
+  const list = Array.isArray(account?.entitlements) ? account.entitlements : [];
+  return list.filter((item) => item && (item.status === 'active' || item.state === 'active'));
+}
+
+// entitlementModelIds collects the model ids the account is entitled to via its
+// active plans. Returns null when no entitlement data is available, so callers
+// can fall back to the catalog's own free flag.
+export function entitlementModelIds(account) {
+  const active = activeEntitlements(account);
+  const all = new Set();
+  const free = new Set();
+  const paid = new Set();
+  for (const entitlement of active) {
+    if (!Array.isArray(entitlement.model_ids)) continue;
+    for (const id of entitlement.model_ids) {
+      if (typeof id !== 'string' || !id) continue;
+      all.add(id);
+      if (entitlement.is_free === true) free.add(id);
+      else if (entitlement.is_free === false) paid.add(id);
+    }
+  }
+  if (!all.size) return null;
+  return { all, free, paid };
+}
+
+// usableModel decides whether a catalog entry is callable by this account:
+// an AMD model only when it is not activation-locked, a standalone model (the
+// free one) always, otherwise only when an active entitlement names it.
+export function usableModel(model, ids) {
+  if (!model || typeof model.id !== 'string' || !model.id) return false;
+  if (model.provider === 'amd') return model.activation_required !== true;
+  if (model.standalone === true) return true;
+  if (ids) return ids.all.has(model.id);
+  return model.is_free === true && model.activation_required !== true;
+}
+
 export function createCloudClient({ getAuth, saveAuth, lock, fetcher = fetch }) {
   let cached;
   let refreshing;
@@ -71,7 +111,7 @@ export function createCloudClient({ getAuth, saveAuth, lock, fetcher = fetch }) 
 
   const send = async (value, path, { method = 'GET', body = '', token, idempotency, signal, headers: original } = {}) => {
     const url = new URL(path, value.origin);
-    if (url.origin !== value.origin || !['/v1/models', '/v1/chat/completions', '/v1/messages', '/api/v1/product-sessions/refresh'].includes(url.pathname)) throw new Error('The cloud request target is not supported.');
+    if (url.origin !== value.origin || !['/v1/models', '/v1/chat/completions', '/v1/messages', '/api/v1/account', '/api/v1/product-sessions/refresh'].includes(url.pathname)) throw new Error('The cloud request target is not supported.');
     const headers = signedHeaders(value, method, `${url.pathname}${url.search}`, body, token, idempotency);
     for (const name of ['accept', 'anthropic-version', 'anthropic-beta']) {
       const field = original?.get(name);
@@ -126,14 +166,30 @@ export function createCloudClient({ getAuth, saveAuth, lock, fetcher = fetch }) 
     return response;
   };
 
+  const catalogList = async () => {
+    const response = await request('/v1/models?limit=1000&catalog=full');
+    if (!response.ok) { await response.body?.cancel(); throw new Error(`Cherry Cloud model list failed (HTTP ${response.status}).`); }
+    let catalog;
+    try { catalog = await response.json(); } catch { throw new Error('Cherry Cloud returned an invalid model list.'); }
+    if (!Array.isArray(catalog.data)) throw new Error('Cherry Cloud returned an invalid model catalog.');
+    return catalog.data.filter((model) => typeof model?.id === 'string' && model.id.length > 0 && model.id.length <= 256);
+  };
+
+  const accountSnapshot = async () => {
+    const response = await request('/api/v1/account');
+    if (!response.ok) { await response.body?.cancel(); throw new Error(`Cherry Cloud account request failed (HTTP ${response.status}).`); }
+    try { return await response.json(); } catch { throw new Error('Cherry Cloud returned an invalid account snapshot.'); }
+  };
+
   return {
     async models() {
-      const response = await request('/v1/models?limit=1000&catalog=full');
-      if (!response.ok) { await response.body?.cancel(); throw new Error(`Cherry Cloud model list failed (HTTP ${response.status}).`); }
-      let catalog;
-      try { catalog = await response.json(); } catch { throw new Error('Cherry Cloud returned an invalid model list.'); }
-      if (!Array.isArray(catalog.data)) throw new Error('Cherry Cloud returned an invalid model catalog.');
-      return catalog.data.filter((model) => typeof model?.id === 'string' && model.id.length > 0 && model.id.length <= 256 && model.is_free === true && model.activation_required !== true).map((model) => ({ id: model.id, display_name: model.display_name, provider: model.provider, is_free: true, context_window: model.context_window, max_output_tokens: model.max_output_tokens, capabilities: model.capabilities }));
+      const catalog = await catalogList();
+      let ids = null;
+      try { ids = entitlementModelIds(await accountSnapshot()); } catch { /* fall back to the catalog free flag */ }
+      return catalog.filter((model) => usableModel(model, ids));
+    },
+    async account() {
+      return accountSnapshot();
     },
     async fetch(input, init) {
       const inbound = new Request(input, init);
